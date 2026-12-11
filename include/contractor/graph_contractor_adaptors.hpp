@@ -3,17 +3,62 @@
 
 #include "contractor/contractor_graph.hpp"
 
+#include "util/exception.hpp"
 #include "util/log.hpp"
 #include "util/percent.hpp"
 
 #include <tbb/parallel_sort.h>
 
 #include <functional>
+#include <limits>
 #include <tuple>
 #include <vector>
 
 namespace osrm::contractor
 {
+
+// Keep complete parallel records for device canonicalization, including turn identity.
+template <typename InputEdgeContainer, typename TurnIDFunction = std::identity>
+ContractorGraph toCoherentContractorGraph(NodeID number_of_nodes,
+                                          const InputEdgeContainer &input_edge_list,
+                                          TurnIDFunction turn_id = {})
+{
+    std::vector<ContractorEdge> edges;
+    edges.reserve(input_edge_list.size() * 2);
+    for (const auto &edge : input_edge_list)
+    {
+        if (edge.source == edge.target || edge.data.weight == INVALID_EDGE_WEIGHT ||
+            (!edge.data.forward && !edge.data.backward))
+            continue;
+        const auto id = turn_id(edge.data.turn_id);
+        const auto weight = std::max(edge.data.weight, EdgeWeight{1});
+        const auto duration = to_alias<EdgeDuration>(edge.data.duration);
+        edges.emplace_back(edge.source,
+                           edge.target,
+                           weight,
+                           duration,
+                           edge.data.distance,
+                           1,
+                           id,
+                           false,
+                           edge.data.forward,
+                           edge.data.backward);
+        edges.emplace_back(edge.target,
+                           edge.source,
+                           weight,
+                           duration,
+                           edge.data.distance,
+                           1,
+                           id,
+                           false,
+                           edge.data.backward,
+                           edge.data.forward);
+    }
+    if (edges.size() > std::numeric_limits<ContractorGraph::EdgeIterator>::max())
+        throw util::exception("GPU input incidence count exceeds native edge capacity");
+    tbb::parallel_sort(edges);
+    return ContractorGraph{number_of_nodes, edges};
+}
 
 // Make sure to move in the input edge list!
 template <typename InputEdgeContainer, typename TurnIDFunction = std::identity>

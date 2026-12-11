@@ -3,6 +3,7 @@
 #include "contractor/contractor_graph.hpp"
 #include "contractor/contractor_heap.hpp"
 #include "contractor/contractor_search.hpp"
+#include "contractor/gpu_contractor.hpp"
 #include "contractor/graph_contractor_adaptors.hpp"
 #include "contractor/query_edge.hpp"
 #include "util/exception.hpp"
@@ -804,9 +805,9 @@ std::vector<bool> contractGraph(ContractorGraph &graph,
     return std::move(node_data.is_core);
 }
 
-using GraphAndFilter = std::tuple<QueryGraph, std::vector<std::vector<bool>>>;
-
-GraphAndFilter contractFullGraph(ContractorGraph contractor_graph)
+namespace
+{
+template <typename GraphT> GraphAndFilter contractFullGraphImpl(GraphT contractor_graph)
 {
     auto num_nodes = contractor_graph.GetNumberOfNodes();
     contractGraph(contractor_graph);
@@ -817,23 +818,29 @@ GraphAndFilter contractFullGraph(ContractorGraph contractor_graph)
     return GraphAndFilter{QueryGraph{num_nodes, edges}, {std::move(edge_filter)}};
 }
 
-GraphAndFilter contractExcludableGraph(ContractorGraph contractor_graph_,
-                                       const std::vector<std::vector<bool>> &filters)
+template <typename EdgeContainer, typename GraphT>
+GraphAndFilter contractExcludableGraphImpl(GraphT contractor_graph_,
+                                           const std::vector<std::vector<bool>> &filters)
 {
+    if constexpr (EdgeContainer::IncludesDistance)
+        if (filters.empty() || filters.size() > 8)
+            throw util::exception("GPU output requires one to eight exclusion filters");
     if (filters.size() == 1)
     {
         if (std::all_of(filters.front().begin(), filters.front().end(), [](auto v) { return v; }))
         {
-            return contractFullGraph(std::move(contractor_graph_));
+            return contractFullGraphImpl(std::move(contractor_graph_));
         }
     }
 
     auto num_nodes = contractor_graph_.GetNumberOfNodes();
-    ContractedEdgeContainer edge_container;
-    ContractorGraph shared_core_graph;
+    EdgeContainer edge_container;
+    if constexpr (EdgeContainer::IncludesDistance)
+        edge_container = EdgeContainer(gpu::outputEdgeLimit());
+    GraphT shared_core_graph;
     std::vector<bool> is_shared_core;
     {
-        ContractorGraph contractor_graph = std::move(contractor_graph_);
+        GraphT contractor_graph = std::move(contractor_graph_);
         std::vector<bool> always_allowed(num_nodes, true);
         for (const auto &filter : filters)
         {
@@ -883,6 +890,25 @@ GraphAndFilter contractExcludableGraph(ContractorGraph contractor_graph_,
 
     return GraphAndFilter{QueryGraph{num_nodes, edge_container.edges},
                           edge_container.MakeEdgeFilters()};
+}
+
+} // namespace
+
+GraphAndFilter contractFullGraph(ContractorGraph contractor_graph)
+{ return contractFullGraphImpl(std::move(contractor_graph)); }
+
+GraphAndFilter contractExcludableGraph(ContractorGraph contractor_graph,
+                                       const std::vector<std::vector<bool>> &filters)
+{
+    return contractExcludableGraphImpl<ContractedEdgeContainer>(std::move(contractor_graph),
+                                                                filters);
+}
+
+GraphAndFilter gpu::contractExcludableGraph(ContractorGraph contractor_graph,
+                                            const std::vector<std::vector<bool>> &filters)
+{
+    return contractExcludableGraphImpl<GpuContractedEdgeContainer>(StagingGraph{contractor_graph},
+                                                                   filters);
 }
 
 } // namespace osrm::contractor

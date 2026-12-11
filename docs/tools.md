@@ -120,6 +120,9 @@ osrm-contract <input.osrm> [options]
 | `--parse-conditionals-from-now <utc_timestamp>` | `0` (disabled) | UTC Unix timestamp for evaluating conditional turn restrictions. |
 | `--time-zone-file <file>` | | GeoJSON file with time-zone boundaries, required for conditional restriction parsing. |
 
+See [experimental CUDA contraction](gpu-contraction.md) for the opt-in backend
+and archived benchmarks.
+
 ---
 
 ## osrm-routed

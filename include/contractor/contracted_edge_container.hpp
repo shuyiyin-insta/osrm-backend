@@ -3,6 +3,7 @@
 
 #include "contractor/query_edge.hpp"
 
+#include "util/exception.hpp"
 #include "util/integer_range.hpp"
 #include "util/permutation.hpp"
 
@@ -11,13 +12,14 @@
 #include <algorithm>
 #include <climits>
 #include <cstdint>
+#include <limits>
 #include <numeric>
 #include <vector>
 
 namespace osrm::contractor
 {
 
-struct ContractedEdgeContainer
+template <bool INCLUDE_DISTANCE> struct ContractedEdgeContainerBase
 {
   private:
     using MergedFlags = std::uint8_t;
@@ -25,6 +27,24 @@ struct ContractedEdgeContainer
 
     static bool mergeCompare(const QueryEdge &lhs, const QueryEdge &rhs)
     {
+        if constexpr (INCLUDE_DISTANCE)
+            return std::tie(lhs.source,
+                            lhs.target,
+                            lhs.data.shortcut,
+                            lhs.data.turn_id,
+                            lhs.data.weight,
+                            lhs.data.duration,
+                            lhs.data.forward,
+                            lhs.data.backward,
+                            lhs.data.distance) < std::tie(rhs.source,
+                                                          rhs.target,
+                                                          rhs.data.shortcut,
+                                                          rhs.data.turn_id,
+                                                          rhs.data.weight,
+                                                          rhs.data.duration,
+                                                          rhs.data.forward,
+                                                          rhs.data.backward,
+                                                          rhs.data.distance);
         return std::tie(lhs.source,
                         lhs.target,
                         lhs.data.shortcut,
@@ -49,8 +69,23 @@ struct ContractedEdgeContainer
     }
 
   public:
+    static constexpr bool IncludesDistance = INCLUDE_DISTANCE;
+    static constexpr std::size_t NativeEdgeCountLimit =
+        std::numeric_limits<std::uint32_t>::max() - std::size_t{1};
+
+    explicit ContractedEdgeContainerBase(std::size_t maximum_edges = NativeEdgeCountLimit)
+        : m_maximum_edges(std::min(maximum_edges, NativeEdgeCountLimit))
+    {
+    }
+
     void Insert(std::vector<QueryEdge> new_edges)
     {
+        if constexpr (INCLUDE_DISTANCE)
+        {
+            if (new_edges.size() > m_maximum_edges)
+                throw util::exception("GPU shared-prefix union exceeds native output edge limit");
+            tbb::parallel_sort(new_edges, mergeCompare);
+        }
         BOOST_ASSERT(edges.size() == 0);
         BOOST_ASSERT(flags.empty());
 
@@ -60,6 +95,9 @@ struct ContractedEdgeContainer
 
     void Filter(const std::vector<bool> &filter, std::size_t index)
     {
+        if constexpr (INCLUDE_DISTANCE)
+            if (index >= sizeof(MergedFlags) * CHAR_BIT)
+                throw util::exception("GPU output supports at most eight exclusion filters");
         BOOST_ASSERT(index < sizeof(MergedFlags) * CHAR_BIT);
         const MergedFlags flag = MergedFlags{1} << index;
 
@@ -79,6 +117,11 @@ struct ContractedEdgeContainer
 
     void Merge(std::vector<QueryEdge> new_edges)
     {
+        if constexpr (INCLUDE_DISTANCE)
+            tbb::parallel_sort(new_edges, mergeCompare);
+        if constexpr (INCLUDE_DISTANCE)
+            if (index >= sizeof(MergedFlags) * CHAR_BIT)
+                throw util::exception("GPU output supports at most eight exclusion filters");
         BOOST_ASSERT(index < sizeof(MergedFlags) * CHAR_BIT);
 
         const MergedFlags flag = MergedFlags{1} << index++;
@@ -124,6 +167,13 @@ struct ContractedEdgeContainer
                                return false;
                            });
 
+        if constexpr (INCLUDE_DISTANCE)
+        {
+            const auto appended =
+                static_cast<std::size_t>(std::distance(new_edges.begin(), new_end));
+            if (edges.size() > m_maximum_edges || appended > m_maximum_edges - edges.size())
+                throw util::exception("GPU cross-filter union exceeds native output edge limit");
+        }
         // append new edges
         edges.insert(edges.end(), new_edges.begin(), new_end);
         auto edges_size = edges.size();
@@ -161,10 +211,17 @@ struct ContractedEdgeContainer
         return filters;
     }
 
+  private:
+    std::size_t m_maximum_edges;
+
+  public:
     std::size_t index = 0;
     std::vector<MergedFlags> flags;
     std::vector<QueryEdge> edges;
 };
+using ContractedEdgeContainer = ContractedEdgeContainerBase<false>;
+using GpuContractedEdgeContainer = ContractedEdgeContainerBase<true>;
+
 } // namespace osrm::contractor
 
 #endif

@@ -1,11 +1,13 @@
 #include "contractor/contractor.hpp"
 #include "contractor/files.hpp"
+#include "contractor/gpu_contractor.hpp"
 #include "contractor/graph_contractor.hpp"
 #include "contractor/graph_contractor_adaptors.hpp"
 #include "extractor/files.hpp"
 
 #include "updater/updater.hpp"
 
+#include "util/exception.hpp"
 #include "util/exclude_flag.hpp"
 #include "util/log.hpp"
 #include "util/timing_util.hpp"
@@ -21,6 +23,7 @@ namespace osrm::contractor
 
 int Contractor::Run()
 {
+    const bool use_gpu = gpu::isEnabled();
     tbb::global_control gc(tbb::global_control::max_allowed_parallelism,
                            config.requested_num_threads);
 
@@ -66,17 +69,21 @@ int Contractor::Run()
 
         QueryGraph query_graph;
         std::vector<std::vector<bool>> edge_filters;
-        std::tie(query_graph, edge_filters) = contractExcludableGraph(
-            toContractorGraph(number_of_edge_based_nodes,
-                              edge_based_edge_list,
-                              [&](const EdgeID id)
-                              {
-                                  if (id >= turns.Mapping.size())
-                                      throw util::exception(
-                                          "Invalid original contraction turn identity");
-                                  return turns.Mapping[id];
-                              }),
-            node_filters);
+        const auto map_turn_id = [&](const EdgeID id)
+        {
+            if (id >= turns.Mapping.size())
+                throw util::exception("Invalid original contraction turn identity");
+            return turns.Mapping[id];
+        };
+        if (use_gpu)
+            std::tie(query_graph, edge_filters) = gpu::contractExcludableGraph(
+                toCoherentContractorGraph(
+                    number_of_edge_based_nodes, edge_based_edge_list, map_turn_id),
+                node_filters);
+        else
+            std::tie(query_graph, edge_filters) = contractExcludableGraph(
+                toContractorGraph(number_of_edge_based_nodes, edge_based_edge_list, map_turn_id),
+                node_filters);
         TIMER_STOP(contraction);
         util::Log() << "Contracted graph has " << query_graph.GetNumberOfEdges() << " edges.";
         util::Log() << "Contraction took " << TIMER_SEC(contraction) << " sec";
