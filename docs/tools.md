@@ -105,8 +105,11 @@ osrm-customize <input.osrm> [options]
 
 ## osrm-contract
 
-Builds a Contraction Hierarchy (CH) from the extracted graph. Use this instead
-of `osrm-partition` + `osrm-customize` when you don't need live traffic updates.
+Builds a native CH routing dataset from the extracted graph. Standard CH is
+still the default. CH and CCH use the extracted profile weights directly; no speed
+or turn CSV is required. Experimental CCH optionally reuses an order; its output
+uses the same `osrm-routed -a CH` reader.
+See [the CCH experiment](cch-prototype.md) for order reuse and limitations.
 
 ```
 osrm-contract <input.osrm> [options]
@@ -114,6 +117,11 @@ osrm-contract <input.osrm> [options]
 
 | Flag | Default | Description |
 |------|---------|-------------|
+| `--algorithm <CH\|CCH>` | `CH` | Select standard CH or experimental native CCH preprocessing. Both write `.osrm.hsgr`. |
+| `--cch-order-strategy` | `cut-grouped-directed` | When building a CCH order: `lifted`, `cut`, `cut-grouped`, or `cut-grouped-directed`. The last refines the ordering within terminal cells using directed fill. |
+| `--cch-order-leaf-size` | `16` | Terminal cell size (4–512 CNBG nodes) when building a CCH order. Do not pass this or a strategy when reading a saved order. |
+| `--cch-prepare-only` | `false` | CCH only: write a reusable order to `<input>.osrm.cch`, without applying updates or writing `.osrm.hsgr`. |
+| `--cch-order-file <file>` | | CCH only: read a saved order, or choose the order output path with `--cch-prepare-only`. |
 | `--segment-speed-file <file>` | | CSV with `nodeA,nodeB,speed` columns to override edge weights. Repeatable. |
 | `--turn-penalty-file <file>` | | CSV with `from_node,via_node,to_node,penalty` to override turn weights. Repeatable. |
 | `--edge-weight-updates-over-factor <x>` | `0` (disabled) | Log edges whose weight changed by more than factor `x`. |

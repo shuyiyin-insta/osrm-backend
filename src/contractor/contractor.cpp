@@ -1,4 +1,5 @@
 #include "contractor/contractor.hpp"
+#include "contractor/cch.hpp"
 #include "contractor/files.hpp"
 #include "contractor/graph_contractor.hpp"
 #include "contractor/graph_contractor_adaptors.hpp"
@@ -21,6 +22,11 @@ namespace osrm::contractor
 
 int Contractor::Run()
 {
+    if (config.algorithm == ContractAlgorithm::CCH)
+    {
+        cch::run(config);
+        return 0;
+    }
     tbb::global_control gc(tbb::global_control::max_allowed_parallelism,
                            config.requested_num_threads);
 

@@ -42,9 +42,26 @@ return_code parseArguments(int argc,
         boost::program_options::value<std::string>(&verbosity)->default_value("INFO"),
         std::string("Log verbosity level: " + util::LogPolicy::GetLevels()).c_str());
 
+    std::string algorithm;
+    std::string cch_order_strategy;
     // declare a group of options that will be allowed on command line
     boost::program_options::options_description config_options("Configuration");
     config_options.add_options()(
+        "algorithm,a",
+        boost::program_options::value<std::string>(&algorithm)->default_value("CH"),
+        "Contract with CH or CCH. Both write native CH routing data.")(
+        "cch-prepare-only",
+        boost::program_options::bool_switch(&contractor_config.cch_prepare_only),
+        "CCH: write a reusable order without building a routing metric")(
+        "cch-order-strategy",
+        boost::program_options::value<std::string>(&cch_order_strategy),
+        "CCH order to build: lifted, cut, cut-grouped, cut-grouped-directed (default)")(
+        "cch-order-leaf-size",
+        boost::program_options::value<unsigned>(&contractor_config.cch_order_leaf_size),
+        "CCH terminal cell size when building an order (default 16)")(
+        "cch-order-file",
+        boost::program_options::value<std::filesystem::path>(&contractor_config.cch_order_path),
+        "CCH: order to read, or to write with --cch-prepare-only")(
         "threads,t",
         boost::program_options::value<unsigned int>(&contractor_config.requested_num_threads)
             ->default_value(std::thread::hardware_concurrency()),
@@ -84,7 +101,7 @@ return_code parseArguments(int argc,
     hidden_options.add_options()(
         "input,i",
         boost::program_options::value<std::filesystem::path>(&contractor_config.base_path),
-        "Input file in .osm, .osm.bz2 or .osm.pbf format");
+        "Extracted .osrm dataset prefix");
 
     // positional option
     boost::program_options::positional_options_description positional_options;
@@ -128,23 +145,70 @@ return_code parseArguments(int argc,
         return return_code::exit;
     }
 
-    if (option_variables.contains("list-inputs"))
+    boost::program_options::notify(option_variables);
+
+    if (algorithm == "CCH")
+        contractor_config.algorithm = contractor::ContractAlgorithm::CCH;
+    else if (algorithm != "CH" || contractor_config.cch_prepare_only ||
+             !contractor_config.cch_order_path.empty())
     {
-        contractor::ContractorConfig config;
-        std::set<std::string> seen;
-        config.ListInputFiles(std::cout, seen);
-        config.updater_config.ListInputFiles(std::cout, seen);
-        return return_code::exit;
+        util::Log(logERROR) << "Expected CH or CCH; order options require CCH";
+        return return_code::fail;
     }
 
-    boost::program_options::notify(option_variables);
+    if (option_variables.contains("cch-order-strategy"))
+    {
+        if (contractor_config.algorithm == contractor::ContractAlgorithm::CH ||
+            (!contractor_config.cch_order_path.empty() && !contractor_config.cch_prepare_only))
+        {
+            util::Log(logERROR) << "--cch-order-strategy requires CCH and an order being built";
+            return return_code::fail;
+        }
+        if (cch_order_strategy == "cut")
+            contractor_config.cch_order_strategy = contractor::cch::OrderStrategy::Cut;
+        else if (cch_order_strategy == "cut-grouped")
+            contractor_config.cch_order_strategy = contractor::cch::OrderStrategy::CutGrouped;
+        else if (cch_order_strategy == "cut-grouped-directed")
+            contractor_config.cch_order_strategy =
+                contractor::cch::OrderStrategy::CutGroupedDirected;
+        else if (cch_order_strategy == "lifted")
+            contractor_config.cch_order_strategy = contractor::cch::OrderStrategy::Lifted;
+        else
+        {
+            util::Log(logERROR) << "Expected CCH order strategy lifted, cut, cut-grouped, "
+                                   "or cut-grouped-directed";
+            return return_code::fail;
+        }
+    }
+
+    if (option_variables.contains("cch-order-leaf-size") &&
+        (contractor_config.algorithm == contractor::ContractAlgorithm::CH ||
+         (!contractor_config.cch_order_path.empty() && !contractor_config.cch_prepare_only) ||
+         contractor_config.cch_order_leaf_size < 4 || contractor_config.cch_order_leaf_size > 512))
+    {
+        util::Log(logERROR)
+            << "--cch-order-leaf-size requires CCH building an order and 4-512 nodes";
+        return return_code::fail;
+    }
+
+    if (option_variables.contains("list-inputs"))
+    {
+        std::set<std::string> seen;
+        contractor_config.ListInputFiles(std::cout, seen);
+        contractor_config.updater_config.ListInputFiles(std::cout, seen);
+        if (contractor_config.algorithm != contractor::ContractAlgorithm::CH &&
+            (contractor_config.cch_prepare_only || contractor_config.cch_order_path.empty()))
+        {
+            std::cout << "required .osrm.cnbg\nrequired .osrm.cnbg_to_ebg\n";
+        }
+        return return_code::exit;
+    }
 
     if (!option_variables.contains("input"))
     {
         std::cout << visible_options;
         return return_code::fail;
     }
-
     return return_code::ok;
 }
 
@@ -226,6 +290,11 @@ catch (const osrm::RuntimeError &e)
 catch (const util::exception &e)
 {
     util::DumpMemoryStats();
+    util::Log(logERROR) << e.what();
+    return EXIT_FAILURE;
+}
+catch (const std::filesystem::filesystem_error &e)
+{
     util::Log(logERROR) << e.what();
     return EXIT_FAILURE;
 }

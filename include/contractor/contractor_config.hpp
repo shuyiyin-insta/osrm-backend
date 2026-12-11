@@ -28,6 +28,7 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #ifndef CONTRACTOR_OPTIONS_HPP
 #define CONTRACTOR_OPTIONS_HPP
 
+#include "contractor/cch_order.hpp"
 #include "storage/io_config.hpp"
 #include "updater/updater_config.hpp"
 
@@ -35,6 +36,12 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 namespace osrm::contractor
 {
+
+enum class ContractAlgorithm
+{
+    CH,
+    CCH
+};
 
 struct ContractorConfig final : storage::IOConfig
 {
@@ -65,6 +72,11 @@ struct ContractorConfig final : storage::IOConfig
     updater::UpdaterConfig updater_config;
 
     std::filesystem::path output_path;
+    std::filesystem::path cch_order_path;
+    ContractAlgorithm algorithm = ContractAlgorithm::CH;
+    bool cch_prepare_only = false;
+    cch::OrderStrategy cch_order_strategy = cch::DefaultOrderStrategy;
+    unsigned cch_order_leaf_size = cch::DefaultLeafSize;
     unsigned requested_num_threads = 0;
 };
 } // namespace osrm::contractor
