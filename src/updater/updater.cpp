@@ -123,7 +123,8 @@ updateSegmentData(const UpdaterConfig &config,
                   const SegmentLookupTable &segment_speed_lookup,
                   extractor::SegmentDataContainer &segment_data,
                   std::vector<util::Coordinate> &coordinates,
-                  const extractor::PackedOSMIDs &osm_node_ids)
+                  const extractor::PackedOSMIDs &osm_node_ids,
+                  const bool guard_packed_writes)
 {
     // vector to count used speeds for logging
     // size offset by one since index 0 is used for speeds not from external file
@@ -190,105 +191,155 @@ updateSegmentData(const UpdaterConfig &config,
     tbb::concurrent_vector<GeometryID> updated_segments;
 
     using DirectionalGeometryID = extractor::SegmentDataContainer::DirectionalGeometryID;
-    auto range = tbb::blocked_range<DirectionalGeometryID>(0, segment_data.GetNumberOfGeometries());
-    tbb::parallel_for(
-        range,
-        [&](const auto &range)
+    const DirectionalGeometryID num_geoms = segment_data.GetNumberOfGeometries();
+    auto process_geometry =
+        [&](DirectionalGeometryID geometry_id, auto &counters, std::vector<double> &segment_lengths)
+    {
+        auto nodes_range = segment_data.GetForwardGeometry(geometry_id);
+
+        segment_lengths.clear();
+        segment_lengths.reserve(nodes_range.size() + 1);
+        util::for_each_pair(nodes_range,
+                            [&](const auto &u, const auto &v)
+                            {
+                                segment_lengths.push_back(
+                                    util::coordinate_calculation::greatCircleDistance(
+                                        coordinates[u], coordinates[v]));
+                            });
+
+        auto fwd_weights_range = segment_data.GetForwardWeights(geometry_id);
+        auto fwd_durations_range = segment_data.GetForwardDurations(geometry_id);
+        auto fwd_datasources_range = segment_data.GetForwardDatasources(geometry_id);
+        bool fwd_was_updated = false;
+        for (const auto segment_offset : util::irange<std::size_t>(0, fwd_weights_range.size()))
+        {
+            auto u = osm_node_ids[nodes_range[segment_offset]];
+            auto v = osm_node_ids[nodes_range[segment_offset + 1]];
+
+            // Self-loops are artifical segments (e.g. traffic light nodes), do not
+            // waste time updating them with traffic data
+            if (u == v)
+                continue;
+
+            if (auto value = segment_speed_lookup({u, v}))
+            {
+                auto segment_length = segment_lengths[segment_offset];
+                auto new_duration = convertToDuration(value->speed, segment_length);
+                auto new_weight =
+                    convertToWeight(fwd_weights_range[segment_offset], *value, segment_length);
+                fwd_was_updated = true;
+
+                fwd_weights_range[segment_offset] = new_weight;
+                fwd_durations_range[segment_offset] = new_duration;
+                fwd_datasources_range[segment_offset] = value->source;
+                counters[value->source] += 1;
+            }
+            else
+            {
+                counters[LUA_SOURCE] += 1;
+            }
+        }
+        if (fwd_was_updated)
+            updated_segments.push_back(GeometryID{geometry_id, true});
+
+        // In this case we want it oriented from in forward directions
+        auto rev_weights_range = segment_data.GetReverseWeights(geometry_id) | std::views::reverse;
+        auto rev_durations_range =
+            segment_data.GetReverseDurations(geometry_id) | std::views::reverse;
+        auto rev_datasources_range =
+            segment_data.GetReverseDatasources(geometry_id) | std::views::reverse;
+        bool rev_was_updated = false;
+
+        for (const auto segment_offset : util::irange<std::size_t>(0, rev_weights_range.size()))
+        {
+            auto u = osm_node_ids[nodes_range[segment_offset]];
+            auto v = osm_node_ids[nodes_range[segment_offset + 1]];
+
+            // Self-loops are artifical segments (e.g. traffic light nodes), do not
+            // waste time updating them with traffic data
+            if (u == v)
+                continue;
+
+            if (auto value = segment_speed_lookup({v, u}))
+            {
+                auto segment_length = segment_lengths[segment_offset];
+                auto new_duration = convertToDuration(value->speed, segment_length);
+                auto new_weight =
+                    convertToWeight(rev_weights_range[segment_offset], *value, segment_length);
+                rev_was_updated = true;
+
+                rev_weights_range[segment_offset] = new_weight;
+                rev_durations_range[segment_offset] = new_duration;
+                rev_datasources_range[segment_offset] = value->source;
+                counters[value->source] += 1;
+            }
+            else
+            {
+                counters[LUA_SOURCE] += 1;
+            }
+        }
+        if (rev_was_updated)
+            updated_segments.push_back(GeometryID{geometry_id, false});
+    };
+
+    if (guard_packed_writes)
+    {
+        // Leave a gap of at least one 64-bit storage word between concurrent writes.
+        // The geometry's node span is the packed-array span, including unused endpoints.
+        constexpr std::size_t num_chunks = 32;
+        const auto chunk_sz =
+            std::max<std::size_t>(1, (std::size_t{num_geoms} + num_chunks - 1) / num_chunks);
+        std::vector<std::pair<DirectionalGeometryID, DirectionalGeometryID>> interior_chunks;
+        std::vector<DirectionalGeometryID> boundary_geoms;
+        for (std::size_t c = 0; c < num_geoms; c += chunk_sz)
+        {
+            const auto end =
+                static_cast<DirectionalGeometryID>(std::min<std::size_t>(num_geoms, c + chunk_sz));
+            auto lo = static_cast<DirectionalGeometryID>(c);
+            if (c > 0)
+            {
+                std::size_t guard_entries = 0;
+                while (lo < end && guard_entries < 64)
+                {
+                    guard_entries += segment_data.GetForwardGeometry(lo).size();
+                    boundary_geoms.push_back(lo++);
+                }
+            }
+            if (lo < end)
+                interior_chunks.emplace_back(lo, end);
+        }
+
+        tbb::parallel_for(tbb::blocked_range<std::size_t>(0, interior_chunks.size(), 1),
+                          [&](const auto &cr)
+                          {
+                              auto &counters = segment_speeds_counters.local();
+                              std::vector<double> segment_lengths;
+                              for (std::size_t ci = cr.begin(); ci < cr.end(); ++ci)
+                              {
+                                  const auto [lo, hi] = interior_chunks[ci];
+                                  for (DirectionalGeometryID gid = lo; gid < hi; ++gid)
+                                      process_geometry(gid, counters, segment_lengths);
+                              }
+                          });
         {
             auto &counters = segment_speeds_counters.local();
             std::vector<double> segment_lengths;
-            for (auto geometry_id = range.begin(); geometry_id < range.end(); geometry_id++)
-            {
-                auto nodes_range = segment_data.GetForwardGeometry(geometry_id);
-
-                segment_lengths.clear();
-                segment_lengths.reserve(nodes_range.size() + 1);
-                util::for_each_pair(nodes_range,
-                                    [&](const auto &u, const auto &v)
-                                    {
-                                        segment_lengths.push_back(
-                                            util::coordinate_calculation::greatCircleDistance(
-                                                coordinates[u], coordinates[v]));
-                                    });
-
-                auto fwd_weights_range = segment_data.GetForwardWeights(geometry_id);
-                auto fwd_durations_range = segment_data.GetForwardDurations(geometry_id);
-                auto fwd_datasources_range = segment_data.GetForwardDatasources(geometry_id);
-                bool fwd_was_updated = false;
-                for (const auto segment_offset :
-                     util::irange<std::size_t>(0, fwd_weights_range.size()))
-                {
-                    auto u = osm_node_ids[nodes_range[segment_offset]];
-                    auto v = osm_node_ids[nodes_range[segment_offset + 1]];
-
-                    // Self-loops are artifical segments (e.g. traffic light nodes), do not
-                    // waste time updating them with traffic data
-                    if (u == v)
-                        continue;
-
-                    if (auto value = segment_speed_lookup({u, v}))
-                    {
-                        auto segment_length = segment_lengths[segment_offset];
-                        auto new_duration = convertToDuration(value->speed, segment_length);
-                        auto new_weight = convertToWeight(
-                            fwd_weights_range[segment_offset], *value, segment_length);
-                        fwd_was_updated = true;
-
-                        fwd_weights_range[segment_offset] = new_weight;
-                        fwd_durations_range[segment_offset] = new_duration;
-                        fwd_datasources_range[segment_offset] = value->source;
-                        counters[value->source] += 1;
-                    }
-                    else
-                    {
-                        counters[LUA_SOURCE] += 1;
-                    }
-                }
-                if (fwd_was_updated)
-                    updated_segments.push_back(GeometryID{geometry_id, true});
-
-                // In this case we want it oriented from in forward directions
-                auto rev_weights_range =
-                    segment_data.GetReverseWeights(geometry_id) | std::views::reverse;
-                auto rev_durations_range =
-                    segment_data.GetReverseDurations(geometry_id) | std::views::reverse;
-                auto rev_datasources_range =
-                    segment_data.GetReverseDatasources(geometry_id) | std::views::reverse;
-                bool rev_was_updated = false;
-
-                for (const auto segment_offset :
-                     util::irange<std::size_t>(0, rev_weights_range.size()))
-                {
-                    auto u = osm_node_ids[nodes_range[segment_offset]];
-                    auto v = osm_node_ids[nodes_range[segment_offset + 1]];
-
-                    // Self-loops are artifical segments (e.g. traffic light nodes), do not
-                    // waste time updating them with traffic data
-                    if (u == v)
-                        continue;
-
-                    if (auto value = segment_speed_lookup({v, u}))
-                    {
-                        auto segment_length = segment_lengths[segment_offset];
-                        auto new_duration = convertToDuration(value->speed, segment_length);
-                        auto new_weight = convertToWeight(
-                            rev_weights_range[segment_offset], *value, segment_length);
-                        rev_was_updated = true;
-
-                        rev_weights_range[segment_offset] = new_weight;
-                        rev_durations_range[segment_offset] = new_duration;
-                        rev_datasources_range[segment_offset] = value->source;
-                        counters[value->source] += 1;
-                    }
-                    else
-                    {
-                        counters[LUA_SOURCE] += 1;
-                    }
-                }
-                if (rev_was_updated)
-                    updated_segments.push_back(GeometryID{geometry_id, false});
-            }
-        }); // parallel_for
+            for (const DirectionalGeometryID gid : boundary_geoms)
+                process_geometry(gid, counters, segment_lengths);
+        }
+    }
+    else
+    {
+        tbb::parallel_for(tbb::blocked_range<DirectionalGeometryID>(0, num_geoms),
+                          [&](const auto &range)
+                          {
+                              auto &counters = segment_speeds_counters.local();
+                              std::vector<double> segment_lengths;
+                              for (auto geometry_id = range.begin(); geometry_id < range.end();
+                                   ++geometry_id)
+                                  process_geometry(geometry_id, counters, segment_lengths);
+                          });
+    }
 
     counters_type merged_counters(num_counters, 0);
     for (const auto &counters : segment_speeds_counters)
@@ -540,8 +591,26 @@ Updater::LoadAndUpdateEdgeExpandedGraph(std::vector<extractor::EdgeBasedEdge> &e
 
 EdgeID
 Updater::LoadAndUpdateEdgeExpandedGraph(std::vector<extractor::EdgeBasedEdge> &edge_based_edge_list,
+                                        std::uint32_t &connectivity_checksum) const
+{
+    return loadAndUpdateEdgeExpandedGraph(
+        edge_based_edge_list, nullptr, nullptr, connectivity_checksum);
+}
+
+EdgeID
+Updater::LoadAndUpdateEdgeExpandedGraph(std::vector<extractor::EdgeBasedEdge> &edge_based_edge_list,
                                         std::vector<EdgeWeight> &node_weights,
                                         std::vector<EdgeDuration> &node_durations,
+                                        std::uint32_t &connectivity_checksum) const
+{
+    return loadAndUpdateEdgeExpandedGraph(
+        edge_based_edge_list, &node_weights, &node_durations, connectivity_checksum);
+}
+
+EdgeID
+Updater::loadAndUpdateEdgeExpandedGraph(std::vector<extractor::EdgeBasedEdge> &edge_based_edge_list,
+                                        std::vector<EdgeWeight> *node_weights,
+                                        std::vector<EdgeDuration> *node_durations,
                                         std::uint32_t &connectivity_checksum) const
 {
     storage::requireMutableDataset(config.base_path);
@@ -555,8 +624,9 @@ Updater::LoadAndUpdateEdgeExpandedGraph(std::vector<extractor::EdgeBasedEdge> &e
     std::vector<util::Coordinate> coordinates;
     extractor::PackedOSMIDs osm_node_ids;
 
-    extractor::files::readEdgeBasedNodeWeightsDurations(
-        config.GetPath(".osrm.enw"), node_weights, node_durations);
+    if (node_weights && node_durations)
+        extractor::files::readEdgeBasedNodeWeightsDurations(
+            config.GetPath(".osrm.enw"), *node_weights, *node_durations);
 
     extractor::files::readEdgeBasedGraph(config.GetPath(".osrm.ebg"),
                                          number_of_edge_based_nodes,
@@ -626,7 +696,8 @@ Updater::LoadAndUpdateEdgeExpandedGraph(std::vector<extractor::EdgeBasedEdge> &e
                                              segment_speed_lookup,
                                              segment_data,
                                              coordinates,
-                                             osm_node_ids);
+                                             osm_node_ids,
+                                             node_weights == nullptr);
         // Now save out the updated compressed geometries
         extractor::files::writeSegmentData(config.GetOutputPath(".osrm.geometry"), segment_data);
         TIMER_STOP(segment);
@@ -764,12 +835,15 @@ Updater::LoadAndUpdateEdgeExpandedGraph(std::vector<extractor::EdgeBasedEdge> &e
             // Update the node-weight cache. This is the weight of the edge-based-node
             // only, it doesn't include the turn. We may visit the same node multiple times,
             // but we should always assign the same value here.
-            BOOST_ASSERT(edge.source < node_weights.size());
-            node_weights[edge.source] =
-                from_alias<EdgeWeight::value_type>(node_weights[edge.source]) & 0x80000000
-                    ? new_weight | EdgeWeight{static_cast<EdgeWeight::value_type>(0x80000000)}
-                    : new_weight;
-            node_durations[edge.source] = new_duration;
+            if (node_weights && node_durations)
+            {
+                BOOST_ASSERT(edge.source < node_weights->size());
+                (*node_weights)[edge.source] =
+                    from_alias<EdgeWeight::value_type>((*node_weights)[edge.source]) & 0x80000000
+                        ? new_weight | EdgeWeight{static_cast<EdgeWeight::value_type>(0x80000000)}
+                        : new_weight;
+                (*node_durations)[edge.source] = new_duration;
+            }
 
             // We found a zero-speed edge, so we'll skip this whole edge-based-edge
             // which
@@ -830,14 +904,37 @@ Updater::LoadAndUpdateEdgeExpandedGraph(std::vector<extractor::EdgeBasedEdge> &e
 
     if (updated_segments.size() > 0)
     {
-        tbb::parallel_for(tbb::blocked_range<std::size_t>(0, edge_based_edge_list.size()),
-                          [&](const auto &range)
-                          {
-                              for (auto index = range.begin(); index < range.end(); ++index)
+        bool disjoint_turns = true;
+        if (!node_weights)
+        {
+            // A negative penalty can write back through the turn ID. The cache-free
+            // path can update edges in parallel only when those slots do not alias.
+            std::vector<bool> seen(turn_weight_penalties.size(), false);
+            for (const auto &edge : edge_based_edge_list)
+            {
+                const auto turn = edge.data.turn_id;
+                if (turn >= seen.size() || turn >= turn_duration_penalties.size())
+                    throw util::exception("Turn ID outside penalty arrays" + SOURCE_REF);
+                disjoint_turns &= !seen[turn];
+                seen[turn] = true;
+            }
+        }
+        if (!disjoint_turns)
+        {
+            for (auto &edge : edge_based_edge_list)
+                update_edge(edge);
+        }
+        else
+        {
+            tbb::parallel_for(tbb::blocked_range<std::size_t>(0, edge_based_edge_list.size()),
+                              [&](const auto &range)
                               {
-                                  update_edge(edge_based_edge_list[index]);
-                              }
-                          });
+                                  for (auto index = range.begin(); index < range.end(); ++index)
+                                  {
+                                      update_edge(edge_based_edge_list[index]);
+                                  }
+                              });
+        }
     }
 
     if (config.updatesTurnPenalties())

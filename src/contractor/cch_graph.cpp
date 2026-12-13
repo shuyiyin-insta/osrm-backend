@@ -12,11 +12,6 @@ namespace
 {
 constexpr auto InvalidEdge = std::numeric_limits<EdgeID>::max();
 
-unsigned addWeights(const unsigned first, const unsigned second)
-{
-    BOOST_ASSERT(first <= Infinity && second <= Infinity);
-    return std::min(Infinity, first + second);
-}
 } // namespace
 
 unsigned Topology::numNodes() const { return static_cast<unsigned>(Order.size()); }
@@ -117,99 +112,6 @@ std::optional<Topology> buildTopology(std::vector<NodeID> order, std::span<const
         topology.InputToUp.push_back(static_cast<EdgeID>(found - topology.UpHead.begin()));
     }
     return topology;
-}
-
-template <bool RecordWitnesses>
-static void customize(const Topology &topology,
-                      std::span<const unsigned> input_weights,
-                      Metric &metric,
-                      std::span<NodeID> forward_witnesses,
-                      std::span<NodeID> backward_witnesses)
-{
-    BOOST_ASSERT(input_weights.size() == topology.InputToUp.size());
-    metric.Forward.assign(topology.numArcs(), Infinity);
-    metric.Backward.assign(topology.numArcs(), Infinity);
-    if constexpr (RecordWitnesses)
-    {
-        BOOST_ASSERT(forward_witnesses.size() == topology.numArcs());
-        BOOST_ASSERT(backward_witnesses.size() == topology.numArcs());
-        std::ranges::fill(forward_witnesses, SPECIAL_NODEID);
-        std::ranges::fill(backward_witnesses, SPECIAL_NODEID);
-    }
-    for (std::size_t input = 0; input < input_weights.size(); ++input)
-    {
-        BOOST_ASSERT(input_weights[input] <= Infinity);
-        const auto edge = topology.InputToUp[input];
-        if (edge == InvalidEdge)
-            continue;
-        auto &weight = topology.InputIsUpward[input] ? metric.Forward[edge] : metric.Backward[edge];
-        weight = std::min(weight, input_weights[input]);
-    }
-
-    // Process a parent row only after all lower child rows are final. In the fill graph
-    // every pair of higher neighbors of a lower node is adjacent, so the lookup is total.
-    std::vector<EdgeID> arc_by_head(topology.numNodes(), InvalidEdge);
-    for (NodeID middle = 0; middle < topology.numNodes(); ++middle)
-    {
-        const auto row_begin = topology.UpFirstOut[middle];
-        const auto row_end = topology.UpFirstOut[middle + 1];
-        if (row_begin == row_end)
-            continue;
-        for (EdgeID parent = row_begin; parent < row_end; ++parent)
-            arc_by_head[topology.UpHead[parent]] = parent;
-
-        for (auto down = topology.DownFirstOut[middle]; down < topology.DownFirstOut[middle + 1];
-             ++down)
-        {
-            const auto first = topology.DownToUp[down];
-            const auto forward_first = metric.Forward[first];
-            const auto backward_first = metric.Backward[first];
-            if (forward_first == Infinity && backward_first == Infinity)
-                continue;
-            const auto lower = topology.DownHead[down];
-            const auto end = topology.UpFirstOut[lower + 1];
-            for (EdgeID second = first + 1; second < end; ++second)
-            {
-                const auto parent = arc_by_head[topology.UpHead[second]];
-                BOOST_ASSERT(parent >= row_begin && parent < row_end &&
-                             topology.UpHead[parent] == topology.UpHead[second]);
-                const auto forward = addWeights(backward_first, metric.Forward[second]);
-                const auto backward = addWeights(metric.Backward[second], forward_first);
-                if constexpr (RecordWitnesses)
-                {
-                    // Down rows are sorted by rank: direct arcs win ties, followed by the
-                    // lowest intermediate rank, as in native witness materialization.
-                    if (forward < metric.Forward[parent])
-                    {
-                        metric.Forward[parent] = forward;
-                        forward_witnesses[parent] = lower;
-                    }
-                    if (backward < metric.Backward[parent])
-                    {
-                        metric.Backward[parent] = backward;
-                        backward_witnesses[parent] = lower;
-                    }
-                }
-                else
-                {
-                    metric.Forward[parent] = std::min(metric.Forward[parent], forward);
-                    metric.Backward[parent] = std::min(metric.Backward[parent], backward);
-                }
-            }
-        }
-    }
-}
-
-void customizeMetric(const Topology &topology,
-                     std::span<const unsigned> input_weights,
-                     Metric &metric,
-                     std::span<NodeID> forward_witnesses,
-                     std::span<NodeID> backward_witnesses)
-{
-    if (forward_witnesses.empty() && backward_witnesses.empty())
-        customize<false>(topology, input_weights, metric, {}, {});
-    else
-        customize<true>(topology, input_weights, metric, forward_witnesses, backward_witnesses);
 }
 
 } // namespace osrm::contractor::cch

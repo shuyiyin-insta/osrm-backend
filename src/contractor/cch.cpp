@@ -11,6 +11,7 @@
 #include "util/log.hpp"
 
 #include <tbb/global_control.h>
+#include <tbb/parallel_invoke.h>
 
 #include <chrono>
 #include <cstdint>
@@ -163,38 +164,41 @@ void customize(const ContractorConfig &config)
     util::Log() << (config.cch_order_path.empty() ? "CCH building order took "
                                                   : "CCH reading order took ")
                 << elapsedSeconds(phase) << " seconds";
-    phase = Clock::now();
-    auto topology = buildTopology(std::move(order), arcs);
-    if (!topology)
-        throw util::exception("Could not build the CCH topology for this extract");
-    util::Log() << "CCH topology took " << elapsedSeconds(phase) << " seconds ("
-                << topology->numArcs() << " upward arcs)";
 
     phase = Clock::now();
     auto updater_config = config.updater_config;
     updater_config.output_path = config.output_path;
-    {
-        // The updater currently writes the same node cache entries from multiple turns.
-        const tbb::global_control serial_updates(tbb::global_control::max_allowed_parallelism, 1);
-        std::vector<EdgeWeight> node_weights;
-        std::vector<EdgeDuration> node_durations;
-        graph.NodeCount = updater::Updater(updater_config)
-                              .LoadAndUpdateEdgeExpandedGraph(
-                                  graph.Edges, node_weights, node_durations, graph.Checksum);
-    }
+    std::optional<Topology> topology;
+    guidance::QueryTurnData turns;
+    extractor::ProfileProperties properties;
+    std::vector<std::vector<bool>> filters;
+    double topo_secs = 0.0;
+    graph.NodeCount = updater::Updater(updater_config)
+                          .LoadAndUpdateEdgeExpandedGraph(graph.Edges, graph.Checksum);
+    util::Log() << "CCH load and traffic updates took " << elapsedSeconds(phase) << " seconds";
+
+    phase = Clock::now();
+    tbb::parallel_invoke(
+        [&]
+        {
+            const auto t0 = Clock::now();
+            topology = buildTopology(std::move(order), arcs);
+            topo_secs = elapsedSeconds(t0);
+        },
+        [&] { turns = guidance::makeQueryTurnData(updater_config); },
+        [&]
+        {
+            extractor::files::readProfileProperties(config.GetPath(".osrm.properties"), properties);
+            extractor::EdgeBasedNodeDataContainer nodes;
+            extractor::files::readNodeData(config.GetPath(".osrm.ebg_nodes"), nodes);
+            filters = util::excludeFlagsToNodeFilter(graph.NodeCount, nodes, properties);
+        });
+    if (!topology)
+        throw util::exception("Could not build the CCH topology for this extract");
     if (graphIdentity(graph) != input_identity)
         throw util::exception("The extract topology changed during CCH preprocessing");
-    util::Log() << "CCH load and traffic updates took " << elapsedSeconds(phase) << " seconds";
-    phase = Clock::now();
-    auto turns = guidance::makeQueryTurnData(updater_config);
-    extractor::ProfileProperties properties;
-    extractor::files::readProfileProperties(config.GetPath(".osrm.properties"), properties);
-    auto filters = [&]
-    {
-        extractor::EdgeBasedNodeDataContainer nodes;
-        extractor::files::readNodeData(config.GetPath(".osrm.ebg_nodes"), nodes);
-        return util::excludeFlagsToNodeFilter(graph.NodeCount, nodes, properties);
-    }();
+    util::Log() << "CCH topology took " << topo_secs << " seconds (" << topology->numArcs()
+                << " upward arcs)";
     util::Log() << "CCH loading query metadata took " << elapsedSeconds(phase) << " seconds";
     auto result = exportNativeCH(std::move(*topology), arcs, graph.Edges, turns.Mapping, filters);
     if (!result)

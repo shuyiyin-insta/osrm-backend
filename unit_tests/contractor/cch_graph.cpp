@@ -1,4 +1,4 @@
-#include "contractor/cch_graph.hpp"
+#include "contractor/cch_export.hpp"
 
 #include <boost/test/unit_test.hpp>
 
@@ -13,6 +13,70 @@
 namespace
 {
 namespace cch = osrm::contractor::cch;
+
+struct Metric
+{
+    std::vector<unsigned> Forward, Backward;
+};
+
+std::vector<Metric> exportMetrics(const cch::Topology &topology,
+                                  const std::span<const cch::Arc> arcs,
+                                  const std::span<const unsigned> weights,
+                                  const std::vector<std::vector<bool>> &filters)
+{
+    // Test the records and masks the production exporter actually hands to the reader.
+    std::vector<cch::Arc> indexed_arcs;
+    std::vector<osrm::extractor::EdgeBasedEdge> records;
+    std::vector<EdgeID> mapping;
+    for (EdgeID i = 0; i < arcs.size(); ++i)
+    {
+        const auto &arc = arcs[i];
+        indexed_arcs.push_back({arc.Source, arc.Target, i});
+        mapping.push_back(i);
+        records.emplace_back(arc.Source,
+                             arc.Target,
+                             i,
+                             EdgeWeight{static_cast<int>(weights[i])},
+                             EdgeDuration{1},
+                             EdgeDistance{1},
+                             true,
+                             false);
+    }
+    const auto result = cch::exportNativeCH(topology, indexed_arcs, records, mapping, filters);
+    BOOST_REQUIRE(result.has_value());
+    const auto &graph = result->Metric.graph;
+    BOOST_REQUIRE_EQUAL(graph.GetNumberOfNodes(), topology.numNodes());
+    std::vector<NodeID> rank(topology.numNodes());
+    for (NodeID i = 0; i < rank.size(); ++i)
+        rank[topology.Order[i]] = i;
+    std::vector<Metric> metrics;
+    for (const auto &mask : result->Metric.edge_filter)
+    {
+        BOOST_REQUIRE_EQUAL(mask.size(), graph.GetNumberOfEdges());
+        auto &metric = metrics.emplace_back();
+        metric.Forward.assign(topology.numArcs(), cch::Infinity);
+        metric.Backward.assign(topology.numArcs(), cch::Infinity);
+        for (NodeID source = 0; source < graph.GetNumberOfNodes(); ++source)
+            for (const auto edge : graph.GetAdjacentEdgeRange(source))
+            {
+                if (!mask[edge] || graph.GetTarget(edge) == source)
+                    continue;
+                const auto low = rank[source], high = rank[graph.GetTarget(edge)];
+                BOOST_REQUIRE_LT(low, high);
+                const auto begin = topology.UpHead.begin() + topology.UpFirstOut[low];
+                const auto end = topology.UpHead.begin() + topology.UpFirstOut[low + 1];
+                const auto pos = std::lower_bound(begin, end, high);
+                BOOST_REQUIRE(pos != end && *pos == high);
+                const auto &data = graph.GetEdgeData(edge);
+                BOOST_REQUIRE_NE(data.forward, data.backward);
+                auto &cost = (data.forward ? metric.Forward
+                                           : metric.Backward)[pos - topology.UpHead.begin()];
+                BOOST_REQUIRE_EQUAL(cost, cch::Infinity);
+                cost = static_cast<unsigned>(from_alias<int>(data.weight));
+            }
+    }
+    return metrics;
+}
 
 std::vector<unsigned> upwardDistances(const cch::Topology &topology,
                                       const std::vector<unsigned> &weights,
@@ -33,7 +97,7 @@ std::vector<unsigned> upwardDistances(const cch::Topology &topology,
 }
 
 unsigned queryWeight(const cch::Topology &topology,
-                     const cch::Metric &metric,
+                     const Metric &metric,
                      const NodeID source,
                      const NodeID target)
 {
@@ -48,7 +112,7 @@ unsigned queryWeight(const cch::Topology &topology,
 void checkAllPairs(const cch::Topology &topology,
                    const std::span<const cch::Arc> arcs,
                    const std::span<const unsigned> weights,
-                   const cch::Metric &metric)
+                   const Metric &metric)
 {
     const auto node_count = topology.numNodes();
     std::vector<NodeID> rank(node_count);
@@ -120,8 +184,7 @@ BOOST_AUTO_TEST_CASE(reject_invalid_order_and_endpoints)
     BOOST_REQUIRE(empty.has_value());
     BOOST_CHECK_EQUAL(empty->numNodes(), 0u);
     BOOST_CHECK_EQUAL(empty->numArcs(), 0u);
-    cch::Metric metric;
-    cch::customizeMetric(*empty, {}, metric);
+    const auto metric = exportMetrics(*empty, {}, {}, {{}}).front();
     BOOST_CHECK(metric.Forward.empty());
     BOOST_CHECK(metric.Backward.empty());
 }
@@ -132,29 +195,21 @@ BOOST_AUTO_TEST_CASE(parallel_arcs_close_and_reopen)
     const auto topology = cch::buildTopology({1, 2, 0}, arcs);
     BOOST_REQUIRE(topology.has_value());
     BOOST_CHECK_EQUAL(topology->InputToUp[0], topology->InputToUp[1]);
-    cch::Metric metric;
     const std::vector<unsigned> original{9, 2, 3, 0};
-    cch::customizeMetric(*topology, original, metric);
-    const auto original_metric = metric;
-    checkAllPairs(*topology, arcs, original, metric);
-    BOOST_CHECK_EQUAL(queryWeight(*topology, metric, 2, 1), 5u);
-    BOOST_CHECK_EQUAL(queryWeight(*topology, metric, 1, 2), cch::Infinity);
+    const std::vector<std::vector<bool>> filters{{true, true, true}};
+    const auto initial = exportMetrics(*topology, arcs, original, filters).front();
+    checkAllPairs(*topology, arcs, original, initial);
+    BOOST_CHECK_EQUAL(queryWeight(*topology, initial, 2, 1), 5u);
+    BOOST_CHECK_EQUAL(queryWeight(*topology, initial, 1, 2), cch::Infinity);
 
     const std::vector<unsigned> closed{cch::Infinity, cch::Infinity, 3, 0};
-    cch::customizeMetric(*topology, closed, metric);
-    checkAllPairs(*topology, arcs, closed, metric);
-    BOOST_CHECK_EQUAL(queryWeight(*topology, metric, 2, 1), cch::Infinity);
+    const auto updated = exportMetrics(*topology, arcs, closed, filters).front();
+    checkAllPairs(*topology, arcs, closed, updated);
+    BOOST_CHECK_EQUAL(queryWeight(*topology, updated, 2, 1), cch::Infinity);
 
-    cch::customizeMetric(*topology, original, metric);
-    checkAllPairs(*topology, arcs, original, metric);
-    BOOST_CHECK_EQUAL_COLLECTIONS(metric.Forward.begin(),
-                                  metric.Forward.end(),
-                                  original_metric.Forward.begin(),
-                                  original_metric.Forward.end());
-    BOOST_CHECK_EQUAL_COLLECTIONS(metric.Backward.begin(),
-                                  metric.Backward.end(),
-                                  original_metric.Backward.begin(),
-                                  original_metric.Backward.end());
+    const auto reopened = exportMetrics(*topology, arcs, original, filters).front();
+    BOOST_CHECK(reopened.Forward == initial.Forward);
+    BOOST_CHECK(reopened.Backward == initial.Backward);
 }
 
 BOOST_AUTO_TEST_CASE(seeded_directed_all_pairs)
@@ -173,16 +228,22 @@ BOOST_AUTO_TEST_CASE(seeded_directed_all_pairs)
                             999});
         const auto topology = cch::buildTopology(order, arcs);
         BOOST_REQUIRE(topology.has_value());
-        cch::Metric metric;
+        std::vector<std::vector<bool>> filters(2, std::vector<bool>(node_count, true));
+        filters[1][random() % node_count] = false;
         for (unsigned window = 0; window < 3; ++window)
         {
             BOOST_TEST_CONTEXT("graph=" << graph << ", window=" << window)
             {
                 std::vector<unsigned> weights(arcs.size());
                 for (auto &weight : weights)
-                    weight = random() % 5 == 0 ? cch::Infinity : random() % 100;
-                cch::customizeMetric(*topology, weights, metric);
-                checkAllPairs(*topology, arcs, weights, metric);
+                    weight = random() % 5 == 0 ? cch::Infinity : 1 + random() % 100;
+                const auto metrics = exportMetrics(*topology, arcs, weights, filters);
+                BOOST_REQUIRE_EQUAL(metrics.size(), filters.size());
+                checkAllPairs(*topology, arcs, weights, metrics[0]);
+                for (EdgeID i = 0; i < arcs.size(); ++i)
+                    if (!filters[1][arcs[i].Source] || !filters[1][arcs[i].Target])
+                        weights[i] = cch::Infinity;
+                checkAllPairs(*topology, arcs, weights, metrics[1]);
             }
         }
     }

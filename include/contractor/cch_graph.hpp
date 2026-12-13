@@ -28,22 +28,11 @@ struct Topology
     unsigned numArcs() const;
 };
 
-struct Metric
-{
-    std::vector<unsigned> Forward, Backward;
-};
-
 constexpr unsigned Infinity = std::numeric_limits<int>::max();
 
 // Order maps rank to original node ID. Input mappings and weights follow span order,
 // not RecordIndex. Self-loops map to the invalid EdgeID and do not affect the metric.
 std::optional<Topology> buildTopology(std::vector<NodeID> order, std::span<const Arc> arcs);
-void customizeMetric(const Topology &topology,
-                     std::span<const unsigned> input_weights,
-                     Metric &metric,
-                     std::span<NodeID> forward_witnesses = {},
-                     std::span<NodeID> backward_witnesses = {});
-
 } // namespace osrm::contractor::cch
 
 #endif
